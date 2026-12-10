@@ -92,14 +92,16 @@ COLUMN_ALIASES: dict[str, str] = {
     "ADDR":                 "consignee_address",
 
     # Dispatch Destination (Gravel / Consignee flow)
-    "DISPATCH DESTINATION": "dispatch_destination",
-    "DISPATCH_DESTINATION": "dispatch_destination",
-    "DESTINATION":          "dispatch_destination",
-    "DEST":                 "dispatch_destination",
-    "DELIVERY LOCATION":    "dispatch_destination",
-    "LOCATION":             "dispatch_destination",
-    "PLACE":                "dispatch_destination",
-    "SITE":                 "dispatch_destination",
+    "DISPATCH DESTINATION":      "dispatch_destination",
+    "DISPATCH_DESTINATION":      "dispatch_destination",
+    "DESTINATION(VILLAGE/TOWN)": "dispatch_destination",
+    "DESTINATION (VILLAGE/TOWN)":"dispatch_destination",
+    "DESTINATION":               "dispatch_destination",
+    "DEST":                      "dispatch_destination",
+    "DELIVERY LOCATION":         "dispatch_destination",
+    "LOCATION":                  "dispatch_destination",
+    "PLACE":                     "dispatch_destination",
+    "SITE":                      "dispatch_destination",
 
     # Distance in K.M (Gravel / Consignee flow)
     "DISTANCE IN K.M":      "distance_km",

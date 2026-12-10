@@ -74,15 +74,16 @@ def _make_rt():
         "log_lines": [], "pdf_files": [],
         "live_success": 0, "live_failed": 0, "live_skipped": 0,
         "progress_done": 0, "progress_total": 0,
-        "error_msg": "",
+        "error_msg": "", "run_username": "",
     }
 
 # Session state keyed by plant_name
 if "mp_rt"  not in st.session_state: st.session_state.mp_rt  = {}
 if "mp_cfg" not in st.session_state: st.session_state.mp_cfg = {}
 if "mp_sel" not in st.session_state: st.session_state.mp_sel = None
-# Per-plant TP credential overrides (username/password entered by user for TP mode)
+# Per-plant credential overrides (manual-only modes and editable DB-seeded modes)
 if "mp_tp_creds" not in st.session_state: st.session_state.mp_tp_creds = {}
+if "mp_db_creds" not in st.session_state: st.session_state.mp_db_creds = {}
 
 # Initialise state for any new plants
 for _p in _db_plants:
@@ -308,7 +309,7 @@ justify-content:space-between;box-shadow:0 8px 32px rgba(21,101,192,.4)">
   <div>
     <div style="font-size:1.8rem;font-weight:700;color:#fff;">🏭 {_sel}</div>
     <div style="color:rgba(255,255,255,.7);font-size:.85rem;margin-top:4px;">
-      Credentials loaded from database · Mode &amp; Excel selected below
+      Credentials pre-filled from DB or entered manually · Mode &amp; Excel selected below
     </div>
   </div>
   <div style="background:rgba(255,255,255,.15);border:1.5px solid {_bclr};
@@ -342,13 +343,24 @@ with _col_l:
                                      disabled=_rt["running"])
     st.markdown('</div>', unsafe_allow_html=True)
 
-    # ── Credentials card — behaviour depends on selected mode and plant custom rules ─
+    # ── Credentials card — editable inputs (blank in manual modes, DB-seeded otherwise) ─
     _use_manual = _should_use_manual_creds(_sel, _cfg["mode"])
 
-    # Initialise TP credential store for this plant if missing (acts as the manual input cache)
+    # Initialise manual-only credential store for this plant if missing
     if _sel not in st.session_state.mp_tp_creds:
         st.session_state.mp_tp_creds[_sel] = {"username": "", "password": ""}
     _tp_creds = st.session_state.mp_tp_creds[_sel]
+
+    # Initialise editable DB-seeded credential store (re-seed only if DB record changed)
+    _db_seed = (_pdata["username"], _pdata["password"])
+    _db_entry = st.session_state.mp_db_creds.get(_sel)
+    if _db_entry is None or _db_entry.get("_seed") != _db_seed:
+        st.session_state.mp_db_creds[_sel] = {
+            "username": _pdata["username"],
+            "password": _pdata["password"],
+            "_seed": _db_seed,
+        }
+    _db_creds = st.session_state.mp_db_creds[_sel]
 
     if _use_manual:
         # User supplies username + password manually
@@ -378,26 +390,36 @@ with _col_l:
         )
         st.markdown('</div>', unsafe_allow_html=True)
     else:
-        # Credentials come silently from database
-        st.markdown(f'<div class="card"><div class="card-t">🔒 Credentials (from Database - {_cfg["mode"]} mode)</div>',
+        # Pre-filled from database, editable by user to override manually
+        st.markdown(f'<div class="card"><div class="card-t">🔐 Login Credentials ({_cfg["mode"]} mode)</div>',
                     unsafe_allow_html=True)
-        st.markdown(f"""
-<div style="display:grid;gap:8px;">
-  <div style="background:rgba(15,23,42,.6);border-radius:8px;padding:10px 14px;
-  display:flex;justify-content:space-between;align-items:center;">
-    <span style="color:#64748b;font-size:.82rem;">👤 Username</span>
-    <span style="color:#e2e8f0;font-size:.85rem;font-weight:600;">{_pdata['username']}</span>
-  </div>
-  <div style="background:rgba(15,23,42,.6);border-radius:8px;padding:10px 14px;
-  display:flex;justify-content:space-between;align-items:center;">
-    <span style="color:#64748b;font-size:.82rem;">🔑 Password</span>
-    <span style="color:#e2e8f0;font-size:.85rem;font-weight:600;">{'•' * 8}</span>
-  </div>
-</div>
-<div style="margin-top:6px;font-size:.75rem;color:#475569;">
-  🔒 Username &amp; password auto-loaded from DB · To update go to <b>⚙️ Plant Config</b>
-</div>""", unsafe_allow_html=True)
+        _db_creds["username"] = st.text_input(
+            "👤 Username",
+            value=_db_creds.get("username", ""),
+            key=f"db_user_{_sel}",
+            disabled=_rt["running"],
+            placeholder="Enter portal username…",
+            help="Pre-filled from database — edit to override manually for this run.",
+        )
+        _db_creds["password"] = st.text_input(
+            "🔑 Password",
+            value=_db_creds.get("password", ""),
+            key=f"db_pass_{_sel}",
+            type="password",
+            disabled=_rt["running"],
+            placeholder="Enter portal password…",
+            help="Pre-filled from database — edit to override manually for this run.",
+        )
+        st.markdown(
+            '<div style="margin-top:6px;font-size:.75rem;color:#475569;">'
+            '✏️ Pre-filled from database — you can edit these manually before starting '
+            '(changes are not saved back to DB). To update defaults, go to <b>⚙️ Plant Config</b>.'
+            '</div>',
+            unsafe_allow_html=True,
+        )
         st.markdown('</div>', unsafe_allow_html=True)
+
+    _active_creds = _tp_creds if _use_manual else _db_creds
 
     # ── PDF Save Folder — always visible for ALL modes ─────────────────────────
     st.markdown('<div class="card"><div class="card-t">📁 PDF Save Folder</div>',
@@ -482,14 +504,13 @@ with _col_l:
     st.markdown('</div>', unsafe_allow_html=True)
 
     # Start / Stop
-    # Validate that the user has entered credentials if manual input is enabled
-    _use_manual = _should_use_manual_creds(_sel, _cfg["mode"])
-    _creds_ok = (not _use_manual) or (
-        bool(_tp_creds.get("username", "").strip()) and
-        bool(_tp_creds.get("password", "").strip())
+    # Validate that username and password are present (whether manual or DB-seeded)
+    _creds_ok = (
+        bool(_active_creds.get("username", "").strip()) and
+        bool(_active_creds.get("password", "").strip())
     )
     _ready = bool(_cfg.get("records")) and _creds_ok
-    if _use_manual and not _creds_ok and _cfg.get("records"):
+    if not _creds_ok and _cfg.get("records"):
         st.warning(f"⚠️ Enter your {_cfg['mode']} portal username and password above before starting.")
 
     _b1, _b2 = st.columns(2)
@@ -502,13 +523,9 @@ with _col_l:
 
             _lrt = st.session_state.mp_rt[_sel]
 
-            # Use manually entered credentials if _use_manual is True, otherwise read from DB
-            if _use_manual:
-                _run_username = st.session_state.mp_tp_creds[_sel]["username"].strip()
-                _run_password = st.session_state.mp_tp_creds[_sel]["password"].strip()
-            else:
-                _run_username = _pdata["username"]
-                _run_password = _pdata["password"]
+            # Use the values from the editable credential input fields
+            _run_username = _active_creds.get("username", "").strip()
+            _run_password = _active_creds.get("password", "").strip()
 
             _lps = {
                 "plant_name": _sel,
@@ -528,7 +545,7 @@ with _col_l:
             _lrt["stop_event"].clear()
             _lrt.update({"otp_requested":False,"otp_submitted":False,
                           "running":True,"done":False,"draining":False,"log_lines":[],"pdf_files":[],
-                          "error_msg":"","live_success":0,"live_failed":0,
+                          "error_msg":"","run_username":_run_username,"live_success":0,"live_failed":0,
                           "live_skipped":0,"progress_done":0,
                           "progress_total":len(_lps["records"])})
 
@@ -584,7 +601,7 @@ with _col_l:
         if st.button("🗑️ Reset This Plant", use_container_width=True, key=f"reset_{_sel}"):
             _rt["stop_event"].clear()
             _rt.update({"running":False,"done":False,"draining":False,"log_lines":[],"pdf_files":[],"error_msg":"",
-                        "live_success":0,"live_failed":0,"live_skipped":0,
+                        "run_username":"","live_success":0,"live_failed":0,"live_skipped":0,
                         "progress_done":0,"progress_total":0,
                         "otp_requested":False,"otp_submitted":False})
             st.rerun()
@@ -614,7 +631,7 @@ box-shadow:0 4px 24px rgba(239,68,68,.25);">
         if st.button("✖ Dismiss & Reset Plant", use_container_width=True,
                      key=f"err_dismiss_{_sel}", type="secondary"):
             _rt["stop_event"].set()
-            _rt.update({"error_msg":"","done":False,"running":False,"draining":False,
+            _rt.update({"error_msg":"","run_username":"","done":False,"running":False,"draining":False,
                         "log_lines":[],"pdf_files":[],"otp_requested":False,
                         "otp_submitted":False,"live_success":0,"live_failed":0,
                         "live_skipped":0,"progress_done":0,"progress_total":0})
@@ -625,11 +642,12 @@ box-shadow:0 4px 24px rgba(239,68,68,.25);">
     if not _err:
         _otp_needed = _rt["running"] and _rt["otp_requested"] and not _rt["otp_submitted"]
         if _otp_needed:
+            _otp_user = _rt.get("run_username") or _active_creds.get("username", "") or _pdata["username"]
             st.markdown(
                 f'<div class="otp-box">'
                 f'<div style="font-size:1rem;font-weight:700;color:#fbbf24;">📲 OTP Required!</div>'
                 f'<div style="font-size:.85rem;color:#94a3b8;margin-top:4px;">'
-                f'OTP sent to mobile linked to <b>{_pdata["username"]}</b>.<br>'
+                f'OTP sent to mobile linked to <b>{_otp_user}</b>.<br>'
                 f'Enter it below and click Submit.</div></div>',
                 unsafe_allow_html=True)
         _oc1,_oc2 = st.columns([3,1])

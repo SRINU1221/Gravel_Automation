@@ -199,21 +199,37 @@ AGGREGATOR_DDL = [
 #  ✅ Confirmed IDs from portal log: MDLRMTP prefix (note the R)
 # ─────────────────────────────────────────────────────────────
 DISPATCH_QTY_INPUT = [
-    # ✅ CONFIRMED portal IDs (from automation log)
-    "input[id*='MDLRMTP_ActualDisptchQty']",
-    "input[id*='MDLRMTP_DispatchQty']",
-    "input[id*='MDLRMTP_Dispatch']:not([id*='Destination'])",
-    "input[name*='MDLRMTP_ActualDisptchQty']",
-    "input[name*='MDLRMTP_Dispatch']:not([name*='Destination'])",
+    # ✅ CONFIRMED portal IDs (from automation log) — exclude Decimal Places inputs
+    "input[id*='MDLRMTP_ActualDisptchQty']:not([id*='Dec']):not([id*='dec'])",
+    "input[id*='MDLRMTP_DispatchQty']:not([id*='Dec']):not([id*='dec'])",
+    "input[id*='MDLRMTP_Dispatch']:not([id*='Destination']):not([id*='Dec']):not([id*='dec'])",
+    "input[name*='MDLRMTP_ActualDisptchQty']:not([name*='Dec']):not([name*='dec'])",
+    "input[name*='MDLRMTP_Dispatch']:not([name*='Destination']):not([name*='Dec']):not([name*='dec'])",
     # Placeholder selectors (from screenshot)
     "input[placeholder='Quantity']",
-    "input[placeholder*='Quantity']",
+    "input[placeholder*='Quantity']:not([placeholder*='Decimal'])",
     # Generic fallbacks
-    "input[id*='MDLMTP_DispatchQty']",
-    "input[id*='DispatchQty']",
-    "input[id*='DispatchQuantity']",
-    "input[id*='Quantity']",
-    "input[id*='Qty']",
+    "input[id*='MDLMTP_DispatchQty']:not([id*='Dec']):not([id*='dec'])",
+    "input[id*='DispatchQty']:not([id*='Dec']):not([id*='dec'])",
+    "input[id*='DispatchQuantity']:not([id*='Dec']):not([id*='dec'])",
+    "input[id*='Quantity']:not([id*='Dec']):not([id*='dec'])",
+    "input[id*='Qty']:not([id*='Dec']):not([id*='dec'])",
+]
+DISPATCH_QTY_DECIMAL_INPUT = [
+    "input[placeholder='Decimal Places']",
+    "input[placeholder*='Decimal Places']",
+    "input[placeholder*='Decimal']",
+    "input[id*='MDLRMTP_ActualDisptchQtyDec']",
+    "input[id*='MDLRMTP_DisptchQtyDec']",
+    "input[id*='MDLRMTP_Decimal']",
+    "input[id*='MDLRMTP_DecPlace']",
+    "input[id*='Decimal']",
+    "input[id*='DecPlace']",
+    "input[id*='decplace']",
+    "input[name*='Decimal']",
+    "input[name*='DecPlace']",
+    "select[id*='Decimal']",
+    "select[id*='DecPlace']",
 ]
 STATIONARY_NO_INPUT = [
     # ✅ CONFIRMED portal ID: ContentPlaceHolder1_txt_MDLRMTP_StationeryNo
@@ -222,6 +238,8 @@ STATIONARY_NO_INPUT = [
     "input[id*='MDLRMTP_Station']",
     "input[name*='MDLRMTP_Station']",
     # Placeholder selectors (from screenshot)
+    "input[placeholder='Stationery Number']",
+    "input[placeholder='Stationary Number']",
     "input[placeholder='Stationery No']",
     "input[placeholder*='Stationery']",
     "input[placeholder*='Stationary']",
@@ -309,6 +327,8 @@ CONSIGNEE_MOBILE_INPUT = [
 ]
 
 DISPATCH_DESTINATION_INPUT = [
+    "input[placeholder='Destination(Village/Town)']",
+    "input[placeholder*='Destination(Village']",
     "input[placeholder='Dispatch Destination']",
     "input[placeholder*='Dispatch Destination']",
     "input[placeholder*='Destination']",
@@ -350,8 +370,11 @@ VEHICLE_TYPE_DDL = [
     # Generic fallbacks
     "select[id*='MDLMTP_VehicleType']",
     "select[id*='VehicleType']",
+    "select[id*='Vehicle_Type']",
     "select[id*='ddlVehicleType']",
     "select[id*='VehType']",
+    "select[name*='VehicleType']",
+    "select[id*='Vehicle']",
 ]
 VEHICLE_TYPE_VALUE = "Tipper"
 
@@ -359,6 +382,9 @@ VEHICLE_NO_INPUT = [
     # ✅ CONFIRMED: ContentPlaceHolder1_txt_MDLRMTP_VehicleNo
     "input[id*='MDLRMTP_VehicleNo']",
     "input[name*='MDLRMTP_VehicleNo']",
+    # Placeholder fallbacks
+    "input[placeholder='Vehicle No']",
+    "input[placeholder*='Vehicle No']",
     # Generic fallbacks
     "input[id*='MDLMTP_VehicleNo']",
     "input[id*='VehicleNo']",
@@ -499,10 +525,14 @@ TP_CALCULATE_BTN = [
     "input[value='Calculate']",
     "button:has-text('CALCULATE')",
     "button:has-text('Calculate')",
+    "a:has-text('CALCULATE')",
+    "input[id*='MDLRMTP_Calculation']",
+    "input[id*='Calculation']",
     "input[id*='btnCalculate']",
     "input[id*='Calculate']",
     "input[id*='btnCalc']",
     "input[id*='Calc']",
+    "button[id*='Calc']",
 ]
 
 TP_SUBMIT_BTN = [

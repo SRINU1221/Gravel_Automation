@@ -1278,12 +1278,311 @@ async def capture_pdf_from_print(
     if not content_ready:
         await popup.wait_for_timeout(1000)  # brief grace if content never detected
 
-    # ── Step 3: Inject DOM cleanup + base tag + barcode rendering ─────────────
+    # ── Step 3: Inject DOM cleanup + base tag + barcode rendering + PDF CSS ───
     log_fn("🔧 Preparing transit pass for PDF generation...")
+    tp_pdf_css = """
+/* Color preservation & white page background */
+* {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+    font-family: 'Times New Roman', Times, serif !important;
+}
+body { background: white !important; margin: 0; padding: 0; }
+
+/* Header block: ASSISTANT DIRECTOR / TRANSIT PASS / Stationery No */
+.tp-header-cell {
+    font-family: 'Times New Roman', Times, serif !important;
+    font-weight: 700 !important;
+    font-size: 14.5px !important;
+    line-height: 20px !important;
+    color: #000000 !important;
+}
+
+/* Barcode & Date/Time of Dispatch row */
+.tp-barcode-cell {
+    width: 34% !important;
+    padding: 2px 6px 3px 6px !important;
+    border-bottom: 1px solid #555555 !important;
+}
+.tp-dispatch-time {
+    width: 66% !important;
+    font-size: 11.5px !important;
+    font-weight: 700 !important;
+    padding: 2px 6px 3px 6px !important;
+    border-bottom: 1px solid #555555 !important;
+    color: #000000 !important;
+    text-align: right !important;
+}
+img#Topbarcode, img#Bottombarcode {
+    display: block !important;
+    width: 225px !important;
+    height: 32px !important;
+    max-width: 100% !important;
+    margin: 1px 0 !important;
+}
+#Topbarcode, #Bottombarcode,
+[id*="barcode"], [id*="Barcode"],
+[class*="barcode"], [class*="Barcode"] {
+    overflow: visible !important;
+}
+#Topbarcode svg, #Bottombarcode svg,
+[id*="barcode"] svg, [id*="Barcode"] svg,
+[class*="barcode"] svg, [class*="Barcode"] svg {
+    display: block !important;
+    width: 225px !important;
+    height: 34px !important;
+    min-height: 34px !important;
+}
+
+/* Data table borders, padding, regular labels, bold readable values */
+table[style*="border: 1px"] {
+    width: 100% !important;
+    border: 1px solid #555555 !important;
+    border-collapse: collapse !important;
+}
+.tp-label-cell {
+    font-family: 'Times New Roman', Times, serif !important;
+    font-weight: 400 !important;
+    font-size: 12px !important;
+    line-height: 1.2 !important;
+    padding: 2px 10px !important;
+    height: 20px !important;
+    color: #000000 !important;
+    border-right: 1px solid #666666 !important;
+    border-bottom: 1px solid #666666 !important;
+}
+.tp-value-cell, .tp-value-cell span {
+    font-family: 'Times New Roman', Times, serif !important;
+    font-weight: 700 !important;
+    font-size: 12px !important;
+    line-height: 1.2 !important;
+    color: #000000 !important;
+}
+.tp-value-cell {
+    padding: 2px 10px !important;
+    height: 20px !important;
+    border-right: 1px solid #666666 !important;
+    border-bottom: 1px solid #666666 !important;
+}
+
+/* Notes / validity lines */
+.tp-note-cell {
+    font-family: 'Times New Roman', Times, serif !important;
+    font-weight: 700 !important;
+    font-size: 11.5px !important;
+    line-height: 1.3 !important;
+    padding: 1px 6px !important;
+}
+.tp-note-secondary {
+    font-weight: 400 !important;
+}
+
+/* Signature section labels */
+#ContentPlaceHolder1_Div1, #ContentPlaceHolder1_Div2,
+td strong, td b,
+.signature, [class*="signature"], [class*="sign"] {
+    font-family: 'Times New Roman', Times, serif !important;
+    font-size: 12px !important;
+    font-weight: 700 !important;
+    color: #000000 !important;
+}
+
+/* Single-page scaling & A4 page size */
+#PrintContent { zoom: 0.87 !important; max-height: 100% !important; page-break-inside: avoid !important; }
+@page { size: A4 portrait; margin: 0.45in 0.14in 0.14in 0.14in !important; }
+"""
+
+    tp_dom_tagger_js = """
+() => {
+    const root = document.getElementById('PrintContent') || document.body;
+    if (!root) return;
+
+    // Ensure border:1px tables without space still match table[style*="border: 1px"]
+    root.querySelectorAll('table').forEach(t => {
+        const st = (t.getAttribute('style') || '').toLowerCase();
+        if (st.includes('border:1px') && !st.includes('border: 1px')) {
+            t.style.width = '100%';
+            t.style.border = '1px solid #555555';
+            t.style.borderCollapse = 'collapse';
+        }
+    });
+
+    // 1. Tag barcode & dispatch time cells
+    root.querySelectorAll('#Topbarcode, #Bottombarcode, [id*="barcode"], [id*="Barcode"]').forEach(bc => {
+        const bcTd = bc.closest('td');
+        if (!bcTd) return;
+        bcTd.classList.add('tp-barcode-cell');
+        const tr = bcTd.parentElement;
+        if (tr && tr.tagName === 'TR') {
+            Array.from(tr.children).forEach(cell => {
+                if ((cell.tagName === 'TD' || cell.tagName === 'TH') && cell !== bcTd) {
+                    cell.classList.add('tp-dispatch-time');
+                }
+            });
+        }
+    });
+
+    // 2. Tag header cells (ASSISTANT DIRECTOR / TRANSIT PASS / Stationery No)
+    root.querySelectorAll('td').forEach(td => {
+        if (td.querySelector('table')) return;
+        if (td.classList.contains('tp-barcode-cell') || td.classList.contains('tp-dispatch-time')) return;
+        const txt = (td.textContent || '').trim().toLowerCase();
+        if (!txt) return;
+        const isNoteOrSigOrLabel = txt.includes('valid') || txt.includes('hours') || txt.includes('note') ||
+                                   txt.includes('signature') || txt.includes('lease holder') ||
+                                   txt.includes('driver') || txt.includes('dispatch') ||
+                                   txt.includes('transit pass no') || txt.includes('transit form no');
+        if (isNoteOrSigOrLabel) return;
+        const parentTable = td.closest('table');
+        const pStyle = parentTable ? (parentTable.getAttribute('style') || '').toLowerCase() : '';
+        const inBorderedDataTable = pStyle.includes('border: 1px') || pStyle.includes('border:1px') ||
+                                    (parentTable && parentTable.getAttribute('border') === '1');
+        const isCenteredOrSpanning = td.colSpan > 1 || (td.getAttribute('align') || '').toLowerCase() === 'center';
+        if (inBorderedDataTable && !isCenteredOrSpanning) return;
+        if (
+            txt.includes('assistant director') ||
+            txt.includes('transit pass') ||
+            txt.includes('transit form') ||
+            txt.includes('stationery') ||
+            txt.includes('stationary') ||
+            txt === 'original' ||
+            txt === 'duplicate'
+        ) {
+            td.classList.add('tp-header-cell');
+        }
+    });
+
+    // 3. Tag note / validity lines
+    root.querySelectorAll('td').forEach(td => {
+        if (td.querySelector('table')) return;
+        if (td.classList.contains('tp-header-cell') || td.classList.contains('tp-barcode-cell') || td.classList.contains('tp-dispatch-time')) return;
+        const txt = (td.textContent || '').trim().toLowerCase();
+        if (!txt) return;
+        if (txt.includes('signature') || txt.includes('lease holder')) return;
+        const tr = td.parentElement;
+        const rowCells = tr ? Array.from(tr.children).filter(c => c.tagName === 'TD' || c.tagName === 'TH') : [];
+        const isSingleColOrSpanning = rowCells.length === 1 || td.colSpan >= 2;
+        const hasRed = !!td.querySelector('font[color="red"], [style*="color:red"], [style*="color: red"], [style*="#ff0000"]') ||
+                       ((td.getAttribute('style') || '').toLowerCase().includes('red'));
+        const isNoteText = /^note\\b/.test(txt) || txt.includes('note:') || txt.includes('note :') ||
+                           txt.includes('valid for') || txt.includes('is valid') || txt.includes('hours from') ||
+                           txt.includes('transit pass is') || txt.includes('duplicate copy') ||
+                           (isSingleColOrSpanning && (txt.includes('check post') || txt.includes('checkpost') || txt.includes('vehicle carrying')));
+        if (hasRed || isNoteText) {
+            td.classList.add('tp-note-cell');
+            if (!hasRed && !/^note\\b/.test(txt) && !txt.includes('note:') && !txt.includes('note :')) {
+                td.classList.add('tp-note-secondary');
+            }
+        }
+    });
+
+    // 4. Tag data table label & value cells
+    root.querySelectorAll('table').forEach(table => {
+        if (table.querySelector('table')) return;
+        const tTxt = (table.textContent || '').toLowerCase();
+        const st = (table.getAttribute('style') || '').toLowerCase();
+        const isDataTable = st.includes('border: 1px') || st.includes('border:1px') ||
+                            table.getAttribute('border') === '1' ||
+                            tTxt.includes('permit no') || tTxt.includes('consignor') ||
+                            tTxt.includes('vehicle') || tTxt.includes('mineral');
+        if (!isDataTable) return;
+
+        table.querySelectorAll('tr').forEach(tr => {
+            if (tr.querySelector('table')) return;
+            const cells = Array.from(tr.children).filter(c => c.tagName === 'TD' || c.tagName === 'TH');
+            if (cells.length < 2) return;
+            if (cells.some(c =>
+                c.classList.contains('tp-barcode-cell') ||
+                c.classList.contains('tp-dispatch-time') ||
+                c.classList.contains('tp-header-cell') ||
+                c.classList.contains('tp-note-cell')
+            )) return;
+
+            let expectLabel = true;
+            cells.forEach(cell => {
+                if (cell.classList.contains('tp-label-cell') || cell.classList.contains('tp-value-cell')) return;
+                const cTxt = (cell.textContent || '').trim();
+                if (cTxt === ':') {
+                    cell.classList.add('tp-label-cell');
+                    return;
+                }
+                const hasBoundSpan = !!cell.querySelector('span[id*="lbl_"], span[id*="Lbl"], span[id*="lbl"]');
+                if (hasBoundSpan) {
+                    cell.classList.add('tp-value-cell');
+                    expectLabel = true;
+                } else if (cTxt.endsWith(':')) {
+                    cell.classList.add('tp-label-cell');
+                    expectLabel = false;
+                } else if (expectLabel) {
+                    cell.classList.add('tp-label-cell');
+                    expectLabel = false;
+                } else {
+                    cell.classList.add('tp-value-cell');
+                    expectLabel = true;
+                }
+            });
+        });
+    });
+
+    // 5. Push Duplicate section down so it fits cleanly below the middle heading on the Royalty form
+    if (!root.querySelector('[data-dup-padded="1"]')) {
+        const headerCells = Array.from(root.querySelectorAll('.tp-header-cell, td'));
+        let dupAnchor = headerCells.find(td => {
+            if (td.querySelector('table')) return false;
+            const t = (td.textContent || '').trim().toLowerCase();
+            return t.includes('duplicate') && !t.includes('duplicate copy') && !t.includes('note') && !t.includes('retain');
+        });
+        if (!dupAnchor) {
+            const adCells = headerCells.filter(td => {
+                if (td.querySelector('table')) return false;
+                return (td.textContent || '').toLowerCase().includes('assistant director');
+            });
+            if (adCells.length >= 2) dupAnchor = adCells[1];
+        }
+        if (!dupAnchor) {
+            const tpCells = headerCells.filter(td => {
+                if (td.querySelector('table')) return false;
+                const t = (td.textContent || '').toLowerCase();
+                return (t.includes('transit pass') || t.includes('transit form')) &&
+                       !t.includes('transit pass no') && !t.includes('transit form no');
+            });
+            if (tpCells.length >= 2) dupAnchor = tpCells[1];
+        }
+        if (!dupAnchor) {
+            dupAnchor = root.querySelector('#Bottombarcode');
+        }
+        if (dupAnchor) {
+            let target = dupAnchor;
+            while (
+                target.parentElement &&
+                target.parentElement !== root &&
+                target.parentElement !== document.body &&
+                !target.parentElement.querySelector('#Topbarcode')
+            ) {
+                target = target.parentElement;
+            }
+            if (target !== root && target !== document.body && !target.querySelector('#Topbarcode')) {
+                const dupOffset = '80px';
+                if (target.tagName === 'TR') {
+                    Array.from(target.children).forEach(c => {
+                        c.style.setProperty('padding-top', dupOffset, 'important');
+                    });
+                } else if (target.tagName === 'TABLE') {
+                    target.style.setProperty('margin-top', dupOffset, 'important');
+                } else {
+                    target.style.setProperty('padding-top', dupOffset, 'important');
+                }
+                target.setAttribute('data-dup-padded', '1');
+            }
+        }
+    }
+}
+"""
+
     for frame in popup.frames:
         try:
             await frame.evaluate("""
-                () => {
+                ({ cssText }) => {
                     // Find the print content container robustly
                     let printDiv = document.getElementById("PrintContent") || 
                                    document.getElementById("printContent") || 
@@ -1307,7 +1606,7 @@ async def capture_pdf_from_print(
 
                     // Replace entire body with only the transit pass content
                     document.body.innerHTML =
-                        '<div id="PrintContent" style="color:black;padding:10px;">'
+                        '<div id="PrintContent" style="color:black;">'
                         + printContent +
                         '</div>';
 
@@ -1322,72 +1621,14 @@ async def capture_pdf_from_print(
                     let loc = window.location.href;
                     base.href = loc.substring(0, loc.lastIndexOf('/') + 1);
 
-                    // ── OS-print equivalent: only force color-accurate backgrounds,
-                    //    let the page's own @media print CSS handle layout (zoom, margins, page breaks)
-                    //    exactly as Chrome's native "Save as PDF" does.
-                    const style = document.createElement("style");
-                    style.textContent =
-                        "* { -webkit-print-color-adjust: exact !important;" +
-                        "    print-color-adjust: exact !important; }" +
-                        "body { background: white !important; }";
-                    document.head.appendChild(style);
-
-                    // ── Font-matching CSS: replicate OS-print typography exactly ──────────
-                    // OS Print uses:
-                    //   Headers (h3, title rows)  → Times New Roman Bold
-                    //   Table content (td, th)    → Times New Roman Regular
-                    //   Red notes / warnings      → Times New Roman Bold (colour preserved)
-                    //   Signature labels           → Arial Bold
-                    const fontStyle = document.createElement("style");
-                    fontStyle.textContent = `
-                        /* ── Base: all text defaults to Times New Roman Regular ── */
-                        *, body, div, p, span, li, td, th, label, input {
-                            font-family: 'Times New Roman', Times, serif !important;
-                        }
-
-                        /* ── Headers: ASSISTANT DIRECTOR line, form title, IFMS ── */
-                        h1, h2, h3, h4, h5, h6,
-                        td[align="center"] b,
-                        td[align="center"] strong,
-                        .title, .heading,
-                        [class*="title"], [class*="heading"],
-                        [class*="header"] {
-                            font-family: 'Times New Roman', Times, serif !important;
-                            font-weight: bold !important;
-                        }
-
-                        /* ── Table column headers (SNo, District, Mandal…) ── */
-                        th,
-                        thead td,
-                        tr:has(th) td {
-                            font-family: 'Times New Roman', Times, serif !important;
-                            font-weight: bold !important;
-                        }
-
-                        /* ── Table data cells: Regular weight ── */
-                        tbody td {
-                            font-family: 'Times New Roman', Times, serif !important;
-                            font-weight: normal !important;
-                        }
-
-                        /* ── Red note lines at bottom of each section ── */
-                        font[color="red"], span[style*="color:red"],
-                        span[style*="color: red"], td[style*="color:red"],
-                        td[style*="color: red"], *[style*="color:#ff"],
-                        *[style*="color: #ff"] {
-                            font-family: 'Times New Roman', Times, serif !important;
-                            font-weight: bold !important;
-                        }
-
-                        /* ── Signature section labels (Assistant Director, Lease Holder, Driver) ── */
-                        td b, td strong,
-                        .signature, [class*="signature"],
-                        [class*="sign"] {
-                            font-family: Arial, 'Helvetica Neue', Helvetica, sans-serif !important;
-                            font-weight: bold !important;
-                        }
-                    `;
-                    document.head.appendChild(fontStyle);
+                    // Inject PDF formatting CSS
+                    let style = document.getElementById("tp-pdf-format-style");
+                    if (!style) {
+                        style = document.createElement("style");
+                        style.id = "tp-pdf-format-style";
+                        document.head.appendChild(style);
+                    }
+                    style.textContent = cssText;
 
                     // Re-render barcodes using the portal's local $Barcode library
                     try {
@@ -1396,7 +1637,8 @@ async def capture_pdf_from_print(
                             const passNoEl = document.getElementById("ContentPlaceHolder1_lbl_OPTP_TransitPassNo") ||
                                              document.getElementById("ContentPlaceHolder1_lbl_OPTP_TransitFormNo") ||
                                              document.getElementById("ContentPlaceHolder1_lbl_DPTP_TransitPassNo") ||
-                                             document.getElementById("ContentPlaceHolder1_lbl_DPTP_TransitFormNo");
+                                             document.getElementById("ContentPlaceHolder1_lbl_DPTP_TransitFormNo") ||
+                                             document.querySelector("[id*='TransitPassNo'], [id*='TransitFormNo']");
                             if (passNoEl) {
                                 passNo = passNoEl.innerText.trim();
                             } else {
@@ -1407,56 +1649,22 @@ async def capture_pdf_from_print(
                                 }
                             }
                             if (passNo) {
-                                // Barcode tuned to match OS print:
-                                //   width=2  → standard bar thickness (scannable)
-                                //   height=60 → ~1.5cm tall, matches OS print barcode height
                                 $Barcode("#Topbarcode,#Bottombarcode").JsBarcode(passNo, {
-                                    width:           2,
-                                    height:          60,
-                                    margin:          5,
-                                    format:          "CODE128",
-                                    displayValue:    false,
+                                    width: 1,
+                                    height: 30,
+                                    quite: 10,
+                                    format: "CODE128",
                                     backgroundColor: "#fff",
-                                    lineColor:       "#000"
+                                    lineColor: "#000"
                                 });
                             }
                         }
                     } catch (e) {
                         console.error("Barcode rendering error:", e);
                     }
-
-                    // ── Barcode size CSS: stop SVGs from being squashed in layout ──────
-                    const barcodeStyle = document.createElement("style");
-                    barcodeStyle.textContent = `
-                        /* Barcode wrapper elements — full width, no shrink */
-                        #Topbarcode, #Bottombarcode,
-                        [id*="barcode"], [id*="Barcode"],
-                        [class*="barcode"], [class*="Barcode"] {
-                            display       : block   !important;
-                            width         : 100%    !important;
-                            max-width     : 100%    !important;
-                            overflow      : visible !important;
-                            margin        : 4px 0   !important;
-                        }
-                        /* SVG inside barcode containers */
-                        #Topbarcode svg, #Bottombarcode svg,
-                        [id*="barcode"] svg, [id*="Barcode"] svg,
-                        [class*="barcode"] svg, [class*="Barcode"] svg {
-                            width      : 100% !important;
-                            height     : auto !important;
-                            min-height : 60px !important;
-                            display    : block !important;
-                        }
-                        /* Catch-all: any SVG that looks like a barcode (has rect children) */
-                        svg:has(rect) {
-                            min-height : 60px !important;
-                            width      : 100% !important;
-                            display    : block !important;
-                        }
-                    `;
-                    document.head.appendChild(barcodeStyle);
                 }
-            """)
+            """, {"cssText": tp_pdf_css})
+            await frame.evaluate(tp_dom_tagger_js)
             break  # Only need to run on the main frame
         except Exception as e:
             log_fn(f"   ⚠️ DOM prep failed on frame: {e}")
@@ -1465,278 +1673,52 @@ async def capture_pdf_from_print(
     await popup.wait_for_timeout(1000)
     log_fn("   ✓ Page prepared.")
 
-    # ── Guaranteed font + barcode CSS re-injection via popup.evaluate() ──────────
-    # The frame.evaluate() above only injects styles if PrintContent is found.
-    # For TP / Govt. Royalty, the popup DOM may differ — so we re-apply the same
-    # font rules here at the top-level page context (unconditionally, all modes).
+    # ── Guaranteed CSS + DOM class tagging via popup.evaluate() ────────────────
     try:
         await popup.evaluate("""
-            () => {
-                // ── Font-matching CSS (Times New Roman) ───────────────────────
-                const fontStyle = document.createElement('style');
-                fontStyle.id = 'auto-royalty-font-override';
-                fontStyle.textContent = `
-                    *, body, div, p, span, li, td, th, label, input {
-                        font-family: 'Times New Roman', Times, serif !important;
-                    }
-                    h1, h2, h3, h4, h5, h6,
-                    td[align="center"] b, td[align="center"] strong,
-                    .title, .heading,
-                    [class*="title"], [class*="heading"], [class*="header"] {
-                        font-family: 'Times New Roman', Times, serif !important;
-                        font-weight: bold !important;
-                    }
-                    th, thead td, tr:has(th) td {
-                        font-family: 'Times New Roman', Times, serif !important;
-                        font-weight: bold !important;
-                    }
-                    tbody td {
-                        font-family: 'Times New Roman', Times, serif !important;
-                        font-weight: normal !important;
-                    }
-                    font[color="red"], span[style*="color:red"],
-                    span[style*="color: red"], td[style*="color:red"],
-                    td[style*="color: red"] {
-                        font-family: 'Times New Roman', Times, serif !important;
-                        font-weight: bold !important;
-                    }
-                    td b, td strong,
-                    .signature, [class*="signature"], [class*="sign"] {
-                        font-family: Arial, 'Helvetica Neue', Helvetica, sans-serif !important;
-                        font-weight: bold !important;
-                    }
-                `;
-                // Only append if not already added (avoid duplicates on retry)
-                if (!document.getElementById('auto-royalty-font-override')) {
-                    document.head.appendChild(fontStyle);
-                }
-
-                // ── Barcode size CSS ──────────────────────────────────────────
-                const barcodeStyle = document.createElement('style');
-                barcodeStyle.id = 'auto-royalty-barcode-override';
-                barcodeStyle.textContent = `
-                    #Topbarcode, #Bottombarcode,
-                    [id*="barcode"], [id*="Barcode"],
-                    [class*="barcode"], [class*="Barcode"] {
-                        display    : block   !important;
-                        width      : 100%    !important;
-                        max-width  : 100%    !important;
-                        overflow   : visible !important;
-                        margin     : 4px 0   !important;
-                    }
-                    #Topbarcode svg, #Bottombarcode svg,
-                    [id*="barcode"] svg, [id*="Barcode"] svg,
-                    [class*="barcode"] svg, [class*="Barcode"] svg {
-                        width      : 100% !important;
-                        height     : auto !important;
-                        min-height : 60px !important;
-                        display    : block !important;
-                    }
-                    svg:has(rect) {
-                        min-height : 60px !important;
-                        width      : 100% !important;
-                        display    : block !important;
-                    }
-                `;
-                if (!document.getElementById('auto-royalty-barcode-override')) {
-                    document.head.appendChild(barcodeStyle);
-                }
-            }
-        """)
-        log_fn("   ✓ Font + barcode CSS applied (all modes).")
-    except Exception as css_ex:
-        log_fn(f"   ⚠️ Font/barcode CSS injection failed: {css_ex}")
-
-
-    # ── Govt. Royalty: inject compact CSS — kill page-breaks ONLY, preserve spacing ─
-    # We do NOT collapse td padding or div/table margins here.
-    # The natural Original + Duplicate spacing must be preserved (same as TP/MDL).
-    # scale=0.62 in CDP settings handles fitting the content on one A4 page.
-    if compact:
-        log_fn("🗜️ [Govt. Royalty] Injecting compact CSS (page-breaks only)…")
-        try:
-            await popup.evaluate("""
-                () => {
-                    // ── 1. Page-break suppression ──────────────────────────────────────
-                    const style = document.createElement('style');
-                    style.textContent = `
-                        /* Kill ALL page-break rules — scale handles fitting on 1 page */
-                        * {
-                            page-break-before : avoid !important;
-                            page-break-after  : avoid !important;
-                            page-break-inside : avoid !important;
-                            break-before      : avoid !important;
-                            break-after       : avoid !important;
-                            break-inside      : avoid !important;
-                        }
-                        /* Override @page margins to minimal */
-                        @page { margin: 4mm !important; }
-                        /* Hide explicit page-break separator elements only */
-                        hr.pagebreak, .pagebreak, .page-break,
-                        [class*='pagebreak'], [class*='page-break'] {
-                            display : none !important;
-                            height  : 0   !important;
-                            margin  : 0   !important;
-                        }
-                        /* NOTE: Natural Original / Duplicate spacing is preserved.
-                           Do NOT add margin or padding overrides here. */
-                    `;
+            ({ cssText }) => {
+                let style = document.getElementById('tp-pdf-format-style');
+                if (!style) {
+                    style = document.createElement('style');
+                    style.id = 'tp-pdf-format-style';
                     document.head.appendChild(style);
-
-                    // ── 2. Font-matching CSS (Times New Roman) — same as MDL/TP ──────────
-                    // Re-applied here inside popup.evaluate() to guarantee it runs in the
-                    // correct page context for Govt. Royalty (the frame.evaluate() above
-                    // may target a different execution context on the popup page).
-                    const fontStyle = document.createElement('style');
-                    fontStyle.textContent = `
-                        /* Base: all text defaults to Times New Roman Regular */
-                        *, body, div, p, span, li, td, th, label, input {
-                            font-family: 'Times New Roman', Times, serif !important;
-                        }
-                        /* Headers: ASSISTANT DIRECTOR, ZERO TRANSIT FORM, IFMS */
-                        h1, h2, h3, h4, h5, h6,
-                        td[align="center"] b,
-                        td[align="center"] strong,
-                        .title, .heading,
-                        [class*="title"], [class*="heading"],
-                        [class*="header"] {
-                            font-family: 'Times New Roman', Times, serif !important;
-                            font-weight: bold !important;
-                        }
-                        /* Table column headers */
-                        th, thead td, tr:has(th) td {
-                            font-family: 'Times New Roman', Times, serif !important;
-                            font-weight: bold !important;
-                        }
-                        /* Table data cells: Regular weight */
-                        tbody td {
-                            font-family: 'Times New Roman', Times, serif !important;
-                            font-weight: normal !important;
-                        }
-                        /* Red note lines */
-                        font[color="red"], span[style*="color:red"],
-                        span[style*="color: red"], td[style*="color:red"],
-                        td[style*="color: red"], *[style*="color:#ff"],
-                        *[style*="color: #ff"] {
-                            font-family: 'Times New Roman', Times, serif !important;
-                            font-weight: bold !important;
-                        }
-                        /* Signature labels: Arial Bold */
-                        td b, td strong,
-                        .signature, [class*="signature"], [class*="sign"] {
-                            font-family: Arial, 'Helvetica Neue', Helvetica, sans-serif !important;
-                            font-weight: bold !important;
-                        }
-                    `;
-                    document.head.appendChild(fontStyle);
-
-                    // ── 3. Barcode size CSS — prevent SVG squashing ───────────────────
-                    const barcodeStyle = document.createElement('style');
-                    barcodeStyle.textContent = `
-                        #Topbarcode, #Bottombarcode,
-                        [id*="barcode"], [id*="Barcode"],
-                        [class*="barcode"], [class*="Barcode"] {
-                            display    : block   !important;
-                            width      : 100%    !important;
-                            max-width  : 100%    !important;
-                            overflow   : visible !important;
-                            margin     : 4px 0   !important;
-                        }
-                        #Topbarcode svg, #Bottombarcode svg,
-                        [id*="barcode"] svg, [id*="Barcode"] svg,
-                        [class*="barcode"] svg, [class*="Barcode"] svg {
-                            width      : 100% !important;
-                            height     : auto !important;
-                            min-height : 60px !important;
-                            display    : block !important;
-                        }
-                        svg:has(rect) {
-                            min-height : 60px !important;
-                            width      : 100% !important;
-                            display    : block !important;
-                        }
-                    `;
-                    document.head.appendChild(barcodeStyle);
                 }
-            """)
-            await popup.wait_for_timeout(300)
-        except Exception as css_err:
-            log_fn(f"   ⚠️ Compact CSS injection failed: {css_err}")
-
-        # ── Add padding-top to Duplicate section to push it slightly down ─────
-        # This balances the whitespace at the bottom of the A4 page.
-        try:
-            await popup.evaluate("""
-                () => {
-                    // Walk all text nodes to find the one containing 'Duplicate'
-                    const walker = document.createTreeWalker(
-                        document.body, NodeFilter.SHOW_TEXT, null
-                    );
-                    let node;
-                    while ((node = walker.nextNode())) {
-                        if (node.textContent.trim().toLowerCase().includes('duplicate')) {
-                            // Walk up to the nearest block-level container
-                            let el = node.parentElement;
-                            while (el && !['DIV', 'TABLE', 'SECTION'].includes(el.tagName)) {
-                                el = el.parentElement;
-                            }
-                            // Go one level higher to get the section wrapper
-                            if (el && el.parentElement && el.parentElement !== document.body) {
-                                el = el.parentElement;
-                            }
-                            if (el) {
-                                el.style.paddingTop = '20px';
-                            }
-                            break;
-                        }
-                    }
-                }
-            """)
-            log_fn("   ✓ Duplicate section padding-top applied.")
-        except Exception as pad_err:
-            log_fn(f"   ⚠️ Duplicate padding failed: {pad_err}")
+                style.textContent = cssText;
+            }
+        """, {"cssText": tp_pdf_css})
+        await popup.evaluate(tp_dom_tagger_js)
+        log_fn("   ✓ PDF style & formatting applied.")
+    except Exception as css_ex:
+        log_fn(f"   ⚠️ PDF CSS injection failed: {css_ex}")
 
     # ── Step 4: Generate PDF via CDP ────────────────────────────────────────────
-    # MDL / TP mode  → preferCSSPageSize=True, scale=1.0  (page's own @page CSS)
-    # Govt. Royalty  → preferCSSPageSize=False, scale=0.62, tight margins
-    #                   (override page CSS to force single-page output)
     log_fn(f"💾 Generating PDF → {pdf_path.name}")
-    if compact:
-        log_fn("   [Govt. Royalty] compact PDF: scale=0.85, margins=5mm, no @page CSS")
-        cdp_params = {
-            "printBackground":     True,
-            "landscape":           False,
-            "paperWidth":          8.27,    # A4 width  (inches)
-            "paperHeight":         11.69,   # A4 height (inches)
-            "marginTop":           0.20,    # ~5mm — override site's 19mm @page margins
-            "marginBottom":        0.20,
-            "marginLeft":          0.20,
-            "marginRight":         0.20,
-            "preferCSSPageSize":   False,   # we control layout — ignore site @page CSS
-            "displayHeaderFooter": False,
-            "scale":               0.85,    # compress to fit all content on 1 A4 page
-        }
-    else:
-        cdp_params = {
-            "printBackground":    True,
-            "paperWidth":         8.27,
-            "paperHeight":        11.69,
-            "marginTop":          0,
-            "marginBottom":       0,
-            "marginLeft":         0,
-            "marginRight":        0,
-            "preferCSSPageSize":  True,
-            "displayHeaderFooter": False,
-            "landscape":          False,
-            "scale":              1.0,
-        }
+    cdp_params = {
+        "printBackground":     True,
+        "paperWidth":          8.27,   # A4 portrait width (inches)
+        "paperHeight":         11.69,  # A4 portrait height (inches)
+        "marginTop":           0,
+        "marginBottom":        0,
+        "marginLeft":          0,
+        "marginRight":         0,
+        "preferCSSPageSize":   True,   # Respect page's own @page CSS
+        "displayHeaderFooter": False,  # No browser URL / date / page numbers
+        "landscape":           False,
+        "scale":               1.0,
+    }
     try:
         cdp_session = await context.new_cdp_session(popup)
-        result = await cdp_session.send("Page.printToPDF", cdp_params)
-        pdf_bytes = base64.b64decode(result["data"])
-        pdf_path.write_bytes(pdf_bytes)
-        log_fn(f"   ✅ PDF saved successfully → {pdf_path.name} ({len(pdf_bytes):,} bytes)")
-        saved = True
+        try:
+            result = await cdp_session.send("Page.printToPDF", cdp_params)
+            pdf_bytes = base64.b64decode(result["data"])
+            pdf_path.write_bytes(pdf_bytes)
+            log_fn(f"   ✅ PDF saved successfully → {pdf_path.name} ({len(pdf_bytes):,} bytes)")
+            saved = True
+        finally:
+            try:
+                await cdp_session.detach()
+            except Exception:
+                pass
     except Exception as e:
         log_fn(f"   ❌ CDP PDF generation failed: {e}")
         saved = False
@@ -3192,17 +3174,162 @@ class TransitPassAutomation:
         self.log(f"   {step_name}: ⚠ NEXT button not found")
         return False
 
+    async def _click_calculate_btn(self, step_name: str = "CALCULATE") -> bool:
+        """Scroll to and click the CALCULATE button, with JS fallback."""
+        try:
+            await self.page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+            await self.page.wait_for_timeout(150)
+        except Exception:
+            pass
+
+        if await safe_click(self.page, config.TP_CALCULATE_BTN, timeout=3500):
+            self.log(f"   {step_name}: ✓ clicked")
+            return True
+
+        try:
+            js_clicked = await self.page.evaluate("""() => {
+                const candidates = Array.from(
+                    document.querySelectorAll("input[type='submit'], input[type='button'], button, a")
+                );
+                for (const el of candidates) {
+                    if (el.offsetParent === null) continue;
+                    const val = (el.value || el.innerText || "").trim().toUpperCase();
+                    if (val === "CALCULATE") {
+                        el.scrollIntoView({ behavior: 'instant', block: 'center' });
+                        el.click();
+                        return true;
+                    }
+                }
+                return false;
+            }""")
+            if js_clicked:
+                self.log(f"   {step_name}: ✓ clicked via JS")
+                return True
+        except Exception:
+            pass
+
+        return False
+
+    async def _select_vehicle_type(self, v_type: str) -> tuple[bool, bool]:
+        """
+        Select Vehicle Type (defaults to Tipper).
+        Returns (found_dropdown, selected_ok).
+        """
+        target = (v_type or config.VEHICLE_TYPE_VALUE or "Tipper").strip()
+        ddl_sel = await try_selectors(self.page, config.VEHICLE_TYPE_DDL, timeout=1500)
+        if ddl_sel:
+            ok = await safe_select(self.page, [ddl_sel], target)
+            if ok:
+                try:
+                    await self.page.evaluate(
+                        "(s) => { const el = document.querySelector(s); if (el) el.dispatchEvent(new Event('change', { bubbles: true })); }",
+                        ddl_sel,
+                    )
+                except Exception:
+                    pass
+                return True, True
+
+        # Fallback: locate any visible <select> containing an option matching target (e.g. 'Tipper')
+        # and select it via Playwright's select_option so ASP.NET onchange/AutoPostBack fires reliably.
+        try:
+            match_info = await self.page.evaluate("""(target) => {
+                const t = (target || 'Tipper').trim().toLowerCase();
+                document.querySelectorAll('[data-gravel-vtype="1"]').forEach(
+                    el => el.removeAttribute('data-gravel-vtype')
+                );
+                const selects = Array.from(document.querySelectorAll('select'));
+                for (const s of selects) {
+                    if (s.offsetParent === null || s.disabled) continue;
+                    for (const opt of Array.from(s.options)) {
+                        const txt = (opt.text || '').trim().toLowerCase();
+                        if (txt === t || (t && txt.includes(t))) {
+                            s.setAttribute('data-gravel-vtype', '1');
+                            return { found: true, value: opt.value, id: s.id || '', text: opt.text.trim() };
+                        }
+                    }
+                }
+                return { found: false };
+            }""", target)
+            if match_info and match_info.get("found"):
+                tag_sel = "select[data-gravel-vtype='1']"
+                await self.page.select_option(tag_sel, value=match_info["value"])
+                try:
+                    await self.page.evaluate(
+                        "(s) => { const el = document.querySelector(s); if (el) el.dispatchEvent(new Event('change', { bubbles: true })); }",
+                        tag_sel,
+                    )
+                except Exception:
+                    pass
+                self.log(f"   Vehicle Type fallback selected '{match_info.get('text')}' (id='{match_info.get('id')}')")
+                return True, True
+        except Exception:
+            pass
+
+        return bool(ddl_sel), False
+
+    async def _fill_dispatch_quantity(self, dispatch_qty: str) -> bool:
+        """
+        Fill Dispatch Quantity. Supports both a single quantity input and the
+        split 'Quantity' . 'Decimal Places' layout.
+        """
+        if not dispatch_qty:
+            self.log("   Dispatch Quantity: ℹ️ blank in Excel — skipped")
+            return False
+
+        decimal_sel = await try_selectors(self.page, config.DISPATCH_QTY_DECIMAL_INPUT, timeout=800)
+        if not decimal_sel:
+            return await self._fill_form_field(
+                "Dispatch Quantity", "Quantity", dispatch_qty, config.DISPATCH_QTY_INPUT
+            )
+
+        if "." in dispatch_qty:
+            _int_raw, _dec_raw = dispatch_qty.split(".", 1)
+            qty_int = _int_raw.strip() or "0"
+            _dec_clean = _dec_raw.strip()
+        else:
+            qty_int = dispatch_qty
+            _dec_clean = ""
+
+        # Check maxlength of decimal input if applicable
+        max_len = 2
+        try:
+            ml_attr = await self.page.locator(decimal_sel).first.get_attribute("maxlength")
+            if ml_attr and ml_attr.isdigit() and int(ml_attr) > 0:
+                max_len = int(ml_attr)
+        except Exception:
+            pass
+
+        if not _dec_clean:
+            qty_dec = "0" * min(2, max_len)
+        elif len(_dec_clean) == 1 and max_len >= 2:
+            qty_dec = _dec_clean + "0"
+        else:
+            qty_dec = _dec_clean[:max_len]
+
+        int_ok = await self._fill_form_field(
+            "Dispatch Quantity", "Quantity", qty_int, config.DISPATCH_QTY_INPUT
+        )
+        if decimal_sel.lstrip().startswith("select"):
+            dec_ok = await safe_select(self.page, [decimal_sel], qty_dec)
+            if not dec_ok:
+                dec_ok = await safe_select(self.page, [decimal_sel], str(int(qty_dec)))
+            self.log(f"   Decimal Places='{qty_dec}': {'✓' if dec_ok else '⚠'}")
+        else:
+            dec_ok = await self._click_and_fill([decimal_sel], qty_dec, "Decimal Places")
+        return int_ok and dec_ok
+
     async def _process_gravel_flow(
         self, record: dict, label: str, pdf_path: Path
     ) -> bool:
         """
         Gravel (Consignee) Transit Pass flow:
-          1. Type of Consignee → select 'Consignee' (+ GET DETAIL if present)
-          2. Permit Info → select Aggregators from Excel → click Next
-          3. Consignee Info → fill Name, Address, Mobile No, Dispatch Quantity,
-             Dispatch Destination, Distance in K.M, Sale Value, Stationary No → click Next
-          4. Driver Info → fill Vehicle Type, Vehicle No, Driver Name, License, Mobile
-             → Next / Print Transit Pass → capture PDF
+          1. Type of Consignee → select 'Consignee' → click GET DETAILS
+          2. (Optional, legacy portals only) Permit Info → select Aggregators → click Next
+             Otherwise go directly to Consignee Details:
+             fill Name, Address, Mobile No, Destination(Village/Town), Distance in K.M,
+             Vehicle Type ('Tipper'), Vehicle No, Dispatch Quantity (+ Decimal Places),
+             Sale Value, Stationery Number → click CALCULATE (or NEXT)
+          3. Driver Info → fill remaining Driver/Vehicle fields → Print/Submit → capture PDF
         """
         self.log("📋 [Gravel] Step 1 — Type of Consignee (Consignee)…")
 
@@ -3251,19 +3378,29 @@ class TransitPassAutomation:
             pass
         await wait_for_ajax(self.page, timeout=10000)
 
-        # If Permit Info (Aggregator dropdown) is not yet visible, click GET DETAIL(S)
-        agg_ready = await try_selectors(self.page, config.AGGREGATOR_DDL, timeout=1500)
-        if not agg_ready:
+        consignee_probes = (
+            config.CONSIGNEE_NAME_INPUT
+            + config.CONSIGNEE_ADDRESS_INPUT
+            + config.STATIONARY_NO_INPUT
+        )
+
+        # Click GET DETAILS unless Consignee Details / Aggregator section is already visible
+        already_loaded = await try_selectors(
+            self.page, consignee_probes + config.AGGREGATOR_DDL, timeout=1500
+        )
+        if not already_loaded:
             get_btn = await try_selectors(self.page, config.MDL_GET_DETAILS_BTN, timeout=4000)
             if get_btn:
-                self.log(f"   Clicking GET DETAIL [{get_btn}]…")
+                self.log(f"   Clicking GET DETAILS [{get_btn}]…")
                 await safe_click(self.page, [get_btn], timeout=4000)
                 await wait_for_ajax(self.page, timeout=10000)
 
-        # Poll up to 12s for Aggregator dropdown to appear with options
-        self.log("   ⏳ Waiting for Permit Info (Aggregators) to load…")
+        # Poll up to 12s for either Aggregators (legacy) or Consignee Details (direct Step 2)
+        self.log("   ⏳ Waiting for Consignee Details / Permit Info to load…")
+        agg_ready = None
+        consignee_ready = False
         for _ in range(24):
-            cand = await try_selectors(self.page, config.AGGREGATOR_DDL, timeout=500)
+            cand = await try_selectors(self.page, config.AGGREGATOR_DDL, timeout=300)
             if cand:
                 opt_cnt = await self.page.evaluate(
                     """(s) => {
@@ -3279,12 +3416,15 @@ class TransitPassAutomation:
                 if opt_cnt > 0:
                     agg_ready = cand
                     break
-            await self.page.wait_for_timeout(500)
+            if await try_selectors(self.page, consignee_probes, timeout=300):
+                consignee_ready = True
+                break
+            await self.page.wait_for_timeout(400)
 
-        # ── 2. Permit Info — select Aggregators from Excel → click Next ──────
-        self.log("📋 [Gravel] Step 2 — Permit Info (Aggregators)…")
-        await self._step2_aggregator(record.get("aggregator", ""))
+        # ── Optional legacy Aggregator step (only if Aggregator dropdown exists) ─
         if agg_ready:
+            self.log("📋 [Gravel] Permit Info (Aggregators) detected — selecting…")
+            await self._step2_aggregator(record.get("aggregator", ""))
             try:
                 await self.page.evaluate(
                     "(sel) => { const el = document.querySelector(sel); if (el) el.dispatchEvent(new Event('change', { bubbles: true })); }",
@@ -3292,32 +3432,28 @@ class TransitPassAutomation:
                 )
             except Exception:
                 pass
-        await wait_for_ajax(self.page, timeout=8000)
+            await wait_for_ajax(self.page, timeout=8000)
 
-        # Click Next on Permit Info if Consignee Info is not already visible
-        consignee_probes = (
-            config.CONSIGNEE_NAME_INPUT
-            + config.CONSIGNEE_ADDRESS_INPUT
-            + config.STATIONARY_NO_INPUT
-        )
-        consignee_visible = await try_selectors(self.page, consignee_probes, timeout=1200)
-        if not consignee_visible:
-            clicked_next = await self._click_next_btn("Permit Info NEXT")
-            if not clicked_next:
-                await self.page.keyboard.press("Enter")
-            await wait_for_ajax(self.page, timeout=10000)
+            consignee_visible = await try_selectors(self.page, consignee_probes, timeout=1200)
+            if not consignee_visible:
+                clicked_next = await self._click_next_btn("Permit Info NEXT")
+                if not clicked_next:
+                    await self.page.keyboard.press("Enter")
+                await wait_for_ajax(self.page, timeout=10000)
 
-            for _ in range(24):
-                if await try_selectors(self.page, consignee_probes + config.DISPATCH_QTY_INPUT, timeout=500):
-                    break
-                await self.page.wait_for_timeout(500)
+                for _ in range(24):
+                    if await try_selectors(self.page, consignee_probes + config.DISPATCH_QTY_INPUT, timeout=500):
+                        break
+                    await self.page.wait_for_timeout(500)
 
-        _permit_err = await self._detect_page_error()
-        if _permit_err:
-            raise RuntimeError(f"Permit Info validation error: {_permit_err}")
+            _permit_err = await self._detect_page_error()
+            if _permit_err:
+                raise RuntimeError(f"Permit Info validation error: {_permit_err}")
+        elif consignee_ready:
+            self.log("   ✓ CONSIGNEE DETAILS loaded directly after GET DETAILS.")
 
-        # ── 3. Consignee Info form — fill all 8 fields from Excel → Next ─────
-        self.log("📋 [Gravel] Step 3 — CONSIGNEE INFO form…")
+        # ── 2. Consignee Details form — fill fields from Excel → CALCULATE/NEXT ─
+        self.log("📋 [Gravel] Step 2 — CONSIGNEE DETAILS form…")
         await self.page.wait_for_timeout(300)
 
         consignee_name    = str(record.get("consignee_name", "")).strip()
@@ -3330,27 +3466,71 @@ class TransitPassAutomation:
         distance_km       = str(record.get("distance_km", "")).strip()
         sales_value       = str(record.get("sales_value", "")).strip()
         stationary_no     = str(record.get("stationary_no", "")).strip()
+        v_type            = str(record.get("vehicle_type", "")).strip() or config.VEHICLE_TYPE_VALUE
+        veh_no            = str(record.get("vehicle_no", "")).strip()
 
         self.log(
             f"   Name='{consignee_name}' | Addr='{consignee_address}' | Mob='{consignee_mobile}' | "
-            f"Qty='{dispatch_qty}' | Dest='{dispatch_dest}' | Dist='{distance_km}' | "
-            f"Sale='{sales_value}' | StatNo='{stationary_no}'"
+            f"Dest='{dispatch_dest}' | Dist='{distance_km}' | VehType='{v_type}' | VehNo='{veh_no}' | "
+            f"Qty='{dispatch_qty}' | Sale='{sales_value}' | StatNo='{stationary_no}'"
         )
 
-        await self._fill_form_field(
-            "Name", "Name", consignee_name, config.CONSIGNEE_NAME_INPUT
-        )
-        await self._fill_form_field(
-            "Address", "Consignee Address", consignee_address, config.CONSIGNEE_ADDRESS_INPUT
-        )
-        await self._fill_form_field(
-            "Mobile No", "Consignee Mobile No", consignee_mobile, config.CONSIGNEE_MOBILE_INPUT
-        )
+        async def _fill_top_consignee_fields():
+            await self._fill_form_field(
+                "Name", "Consignee Name", consignee_name, config.CONSIGNEE_NAME_INPUT
+            )
+            await self._fill_form_field(
+                "Address", "Consignee Address", consignee_address, config.CONSIGNEE_ADDRESS_INPUT
+            )
+            await self._fill_form_field(
+                "Mobile No", "Consignee Mobile No", consignee_mobile, config.CONSIGNEE_MOBILE_INPUT
+            )
+            dest_sel = await try_selectors(self.page, config.DISPATCH_DESTINATION_INPUT, timeout=2000)
+            if dest_sel and dest_sel.lstrip().startswith("select"):
+                ok_dest = await safe_select(self.page, [dest_sel], dispatch_dest)
+                self.log(f"   Destination(Village/Town): {'✓' if ok_dest else '⚠'} ('{dispatch_dest}')")
+            else:
+                await self._fill_form_field(
+                    "Destination(Village/Town)", "Destination(Village/Town)", dispatch_dest,
+                    config.DISPATCH_DESTINATION_INPUT,
+                )
+            await self._fill_form_field(
+                "Distance In K.M", "Distance In K.M", distance_km, config.DISTANCE_KM_INPUT
+            )
 
-        # Dispatch Quantity (may trigger ASP.NET postback on Tab/change)
-        qty_ok = await self._fill_form_field(
-            "Dispatch Quantity", "Quantity", dispatch_qty, config.DISPATCH_QTY_INPUT
-        )
+        await _fill_top_consignee_fields()
+
+        # If Vehicle Type & Vehicle No are inside CONSIGNEE DETAILS (before CALCULATE), fill them now
+        inline_vtype_found, inline_vtype_ok = await self._select_vehicle_type(v_type)
+        inline_vehicle_filled = False
+        if inline_vtype_found:
+            inline_vehicle_filled = True
+            self.log(f"   Vehicle Type='{v_type}': {'✓' if inline_vtype_ok else '⚠'}")
+            await wait_for_ajax(self.page, timeout=5000)
+            await try_selectors(self.page, config.VEHICLE_NO_INPUT, timeout=3000)
+
+            ok_vno = await self._fill_form_field(
+                "Vehicle No", "Vehicle No", veh_no, config.VEHICLE_NO_INPUT
+            )
+            if not ok_vno and veh_no:
+                ok_vno = await safe_select(self.page, config.VEHICLE_NO_INPUT, veh_no)
+                self.log(f"   Vehicle No='{veh_no}': {'✓' if ok_vno else '⚠'}")
+            await wait_for_ajax(self.page, timeout=4000)
+
+            # Guard against ASP.NET AutoPostBack clearing earlier inputs inside the same UpdatePanel
+            if consignee_name:
+                name_sel = await try_selectors(self.page, config.CONSIGNEE_NAME_INPUT, timeout=800)
+                if name_sel:
+                    try:
+                        cur_name = (await self.page.locator(name_sel).first.input_value()).strip()
+                        if not cur_name:
+                            self.log("   ℹ️ Re-filling top Consignee fields after Vehicle Type postback…")
+                            await _fill_top_consignee_fields()
+                    except Exception:
+                        pass
+
+        # Dispatch Quantity (supports both single field and split Quantity + Decimal Places)
+        qty_ok = await self._fill_dispatch_quantity(dispatch_qty)
         if qty_ok:
             try:
                 await self.page.keyboard.press("Tab")
@@ -3358,37 +3538,19 @@ class TransitPassAutomation:
                 pass
             await wait_for_ajax(self.page, timeout=5000)
 
-        # Dispatch Destination (text input or dropdown)
-        dest_sel = await try_selectors(self.page, config.DISPATCH_DESTINATION_INPUT, timeout=2000)
-        if dest_sel and dest_sel.lstrip().startswith("select"):
-            ok_dest = await safe_select(self.page, [dest_sel], dispatch_dest)
-            self.log(f"   Dispatch Destination: {'✓' if ok_dest else '⚠'} ('{dispatch_dest}')")
-        else:
-            await self._fill_form_field(
-                "Dispatch Destination", "Dispatch Destination", dispatch_dest,
-                config.DISPATCH_DESTINATION_INPUT,
-            )
-
-        await self._fill_form_field(
-            "Distance In K.M", "Distance In K.M", distance_km, config.DISTANCE_KM_INPUT
-        )
         await self._fill_form_field(
             "Sale Value", "Sale Value", sales_value, config.SALES_VALUE_INPUT
         )
         await self._fill_form_field(
-            "Stationery No", "Stationery No", stationary_no, config.STATIONARY_NO_INPUT
+            "Stationery Number", "Stationery Number", stationary_no, config.STATIONARY_NO_INPUT
         )
 
-        # Click Next to proceed to Driver Info form
-        clicked_next = await self._click_next_btn("Consignee Info NEXT")
-        if not clicked_next:
-            # Fallback to CALCULATE if portal uses it instead of NEXT
-            calc_fb = [
-                "input[id*='Calculation']", "input[value='CALCULATE']",
-                "button:has-text('CALCULATE')",
-            ]
-            if not await safe_click(self.page, calc_fb, timeout=3000):
-                await self.page.keyboard.press("Enter")
+        # Click CALCULATE (new CONSIGNEE DETAILS layout) or NEXT (legacy CONSIGNEE INFO layout)
+        clicked_action = await self._click_calculate_btn("Consignee Details CALCULATE")
+        if not clicked_action:
+            clicked_action = await self._click_next_btn("Consignee Info NEXT")
+        if not clicked_action:
+            await self.page.keyboard.press("Enter")
 
         await wait_for_ajax(self.page, timeout=10000)
         await self.page.wait_for_timeout(500)
@@ -3404,11 +3566,19 @@ class TransitPassAutomation:
                 raise ValueError(f"Stationary number validation: {_val_err}")
             raise RuntimeError(f"Consignee Info validation error: {_val_err}")
 
-        # Wait for Driver Info form
-        self.log("   ⏳ Waiting for Driver Info form to appear…")
+        # Wait for Driver Info / Print section to appear after CALCULATE / NEXT
+        self.log("   ⏳ Waiting for Driver Info / next section to appear…")
+        next_probes = (
+            config.DRIVER_NAME_INPUT
+            + config.DRIVER_LICENSE_INPUT
+            + config.PRINT_TP_BTN
+            + config.TP_SUBMIT_BTN
+        )
+        if not inline_vehicle_filled:
+            next_probes = config.VEHICLE_TYPE_DDL + next_probes
         driver_ready = False
         for _ in range(30):
-            if await try_selectors(self.page, config.VEHICLE_TYPE_DDL + config.DRIVER_NAME_INPUT, timeout=500):
+            if await try_selectors(self.page, next_probes, timeout=500):
                 driver_ready = True
                 break
             await self.page.wait_for_timeout(500)
@@ -3417,20 +3587,41 @@ class TransitPassAutomation:
             fields_dbg = await discover_fields(self.page)
             self.log(f"   ⚠️ Driver Info section not found — fields: {[f['id'] for f in fields_dbg if f['id']][:20]}")
 
-        # ── 4. Driver Info form — fill from Excel → Next/Print → PDF ─────────
+        # ── 4. Driver Info form — fill remaining fields from Excel → Next/Print → PDF ─
         self.log("📋 [Gravel] Step 4 — Driver Info form…")
-        v_type = str(record.get("vehicle_type", "")).strip() or config.VEHICLE_TYPE_VALUE
-        ok = await safe_select(self.page, config.VEHICLE_TYPE_DDL, v_type)
-        self.log(f"   Vehicle Type='{v_type}': {'✓' if ok else '⚠'}")
-        await wait_for_ajax(self.page, timeout=8000)
-        await try_selectors(self.page, config.VEHICLE_NO_INPUT, timeout=4000)
+        need_vtype = not inline_vehicle_filled
+        if not need_vtype:
+            # Verify Vehicle Type wasn't reset by CALCULATE postback
+            vt_sel = await try_selectors(self.page, config.VEHICLE_TYPE_DDL, timeout=800)
+            if vt_sel:
+                try:
+                    cur_vt = await self.page.evaluate(
+                        "(s) => { const el = document.querySelector(s); return el ? (el.options[el.selectedIndex]?.text || '') : ''; }",
+                        vt_sel,
+                    )
+                    if not cur_vt.strip() or "select" in cur_vt.strip().lower():
+                        need_vtype = True
+                except Exception:
+                    pass
+        if need_vtype:
+            _, ok = await self._select_vehicle_type(v_type)
+            self.log(f"   Vehicle Type='{v_type}': {'✓' if ok else '⚠'}")
+            await wait_for_ajax(self.page, timeout=8000)
+            await try_selectors(self.page, config.VEHICLE_NO_INPUT, timeout=4000)
 
-        veh_no = str(record.get("vehicle_no", "")).strip()
-        ok = await safe_fill(self.page, config.VEHICLE_NO_INPUT, veh_no)
-        if not ok:
-            ok = await safe_select(self.page, config.VEHICLE_NO_INPUT, veh_no)
-        self.log(f"   Vehicle No='{veh_no}': {'✓' if ok else '⚠'}")
-        await wait_for_ajax(self.page, timeout=5000)
+        vno_sel = await try_selectors(self.page, config.VEHICLE_NO_INPUT, timeout=1500)
+        cur_vno = ""
+        if vno_sel:
+            try:
+                cur_vno = (await self.page.locator(vno_sel).first.input_value()).strip()
+            except Exception:
+                pass
+        if not cur_vno and veh_no:
+            ok = await safe_fill(self.page, config.VEHICLE_NO_INPUT, veh_no)
+            if not ok:
+                ok = await safe_select(self.page, config.VEHICLE_NO_INPUT, veh_no)
+            self.log(f"   Vehicle No='{veh_no}': {'✓' if ok else '⚠'}")
+            await wait_for_ajax(self.page, timeout=5000)
 
         drv_name = str(record.get("driver", "")).strip()
         ok = await safe_fill(self.page, config.DRIVER_NAME_INPUT, drv_name)
